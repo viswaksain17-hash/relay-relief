@@ -38,19 +38,38 @@ function request(s, site, item, qty, priority, dueIn = 30, cold = false) {
   return id;
 }
 
+const idleVehicles = s => s.fleet.filter(v => !v.job && v.online);
+const depotSupports = (depot, request) => !request.cold || depot === 'north';
+const stockFor = (s, depot, request) => s.stock[depot][goods.indexOf(request.item)];
+const vehicleSupports = (spec, request) => !request.cold || spec.cold;
+
+function waitingReason(s, request) {
+  const hasStock = depots.some(depot => depotSupports(depot, request) && stockFor(s, depot, request) > 0);
+  if (!hasStock) {
+    return request.cold
+      ? 'No refrigerated stock. Restock medical kits at Secunderabad hub.'
+      : 'No unreserved stock. Restock a depot.';
+  }
+  if (!idleVehicles(s).some(vehicle => vehicleSupports(equipment(vehicle.id), request))) {
+    return request.cold ? 'Waiting for an available refrigerated vehicle.' : 'Waiting for an available vehicle.';
+  }
+  return 'No compatible pickup and delivery path. Check zones and closures.';
+}
+
 // Supply and fleet agents propose feasible pickup + delivery pairs. Dispatch
 // reserves one proposal at a time so another vehicle cannot claim the same stock.
 export function bids(s, o, rejected = []) {
   const offers = [];
+  const vehicles = idleVehicles(s);
   for (const p of depots) {
-    const available = s.stock[p][goods.indexOf(o.item)];
-    if (!available || (o.cold && p !== 'north')) {
+    const available = stockFor(s, p, o);
+    if (!available || !depotSupports(p, o)) {
       rejected.push(name(p) + (!available ? ' has no free stock' : ' lacks refrigerated storage'));
       continue;
     }
-    for (const v of s.fleet.filter(v => !v.job && v.online)) {
+    for (const v of vehicles) {
       const spec = equipment(v.id);
-      if (o.cold && !spec.cold) {
+      if (!vehicleSupports(spec, o)) {
         rejected.push(v.id + ' lacks refrigeration');
         continue;
       }
@@ -74,53 +93,73 @@ export function bids(s, o, rejected = []) {
   }
   return offers.sort((a, b) => a.score - b.score || a.minutes - b.minutes || a.v.id.localeCompare(b.v.id));
 }
-function dispatch(s) {
-  const pending = s.orders.filter(remaining).sort((a, b) => {
-    if (s.policy === 'FIFO') return a.at - b.at;
-    const priority = levels.indexOf(a.priority) - levels.indexOf(b.priority);
-    return priority || (s.policy === 'Deadline' ? a.due - b.due : 0) || a.at - b.at;
+function requestOrder(policy, a, b) {
+  if (policy === 'FIFO') return a.at - b.at;
+  const priority = levels.indexOf(a.priority) - levels.indexOf(b.priority);
+  return priority || (policy === 'Deadline' ? a.due - b.due : 0) || a.at - b.at;
+}
+
+function reserve(s, request, offers) {
+  const [selected, alternate] = offers;
+  const {p: depot, v: vehicle, qty, minutes} = selected;
+  const index = goods.indexOf(request.item);
+  const supply = qty + ' ' + units[request.item];
+  const location = name(depot);
+  s.stock[depot][index] -= qty;
+  request.sent += qty;
+  request.reason = '';
+  Object.assign(vehicle, {
+    job: request.id,
+    pickup: depot,
+    loaded: vehicle.node === depot,
+    qty,
+    path: [],
+    elapsed: 0,
+    back: 0,
+    hold: false
   });
-  for (const o of pending) {
-    while (remaining(o)) {
+  request.decisions.unshift({
+    at: s.time,
+    policy: s.policy,
+    vehicle: vehicle.id,
+    depot,
+    qty,
+    minutes,
+    pickup: selected.pickupMinutes,
+    delivery: selected.deliveryMinutes,
+    rejected: request.exclusions,
+    alternatives: offers.slice(1, 4).map(bid => ({
+      vehicle: bid.v.id, depot: bid.p, qty: bid.qty, minutes: bid.minutes
+    }))
+  });
+  if (request.decisions.length > 12) request.decisions.pop();
+  log(s, 'Supply', supply + ' reserved', location + ' allocated stock to ' + request.id + '. ' +
+    s.stock[depot][index] + ' remain here.');
+  plan(s, vehicle, true);
+  const next = alternate ? ' Next option ' + alternate.v.id + ' via ' + name(alternate.p) +
+    ' carries ' + alternate.qty + ' in ' + alternate.minutes + ' min.' : '';
+  log(s, 'Dispatch', vehicle.id + ' assigned to ' + name(request.site),
+    request.id + ' · ' + supply + ' via ' + location + '. ' + s.policy + ' policy across ' +
+    offers.length + ' feasible options. ETA ' + minutes + ' min.' + next);
+}
+
+function dispatch(s) {
+  const pending = s.orders.filter(remaining).sort((a, b) => requestOrder(s.policy, a, b));
+  for (const request of pending) {
+    while (remaining(request)) {
       const rejected = [];
-      const offers = bids(s, o, rejected);
-      o.exclusions = [...new Set(rejected)];
+      const offers = bids(s, request, rejected);
+      request.exclusions = [...new Set(rejected)];
       if (!offers.length) {
-        const total = depots.reduce((sum, p) => sum + s.stock[p][goods.indexOf(o.item)], 0);
-        const reason = !total ? 'No unreserved stock. Restock a depot.' : !s.fleet.some(v => v.online && !v.job) ? 'Waiting for an available vehicle.' : o.cold ? 'Check refrigerated stock at Secunderabad, compatible vans and routes.' : 'No compatible pickup and delivery path. Check zones and closures.';
-        if (reason !== o.reason) log(s, 'Dispatch', o.id + ' needs attention', remaining(o) + ' ' + units[o.item] + ' outstanding. ' + reason);
-        o.reason = reason;
+        const reason = waitingReason(s, request);
+        if (reason !== request.reason) {
+          log(s, 'Dispatch', request.id + ' needs attention',
+            remaining(request) + ' ' + units[request.item] + ' outstanding. ' + reason);
+        }
+        request.reason = reason;
         break;
       }
-      const {
-        p,
-        v,
-        qty,
-        minutes
-      } = offers[0];
-      s.stock[p][goods.indexOf(o.item)] -= qty;
-      o.sent += qty;
-      o.reason = '';
-      Object.assign(v, {
-        job: o.id,
-        pickup: p,
-        loaded: v.node === p,
-        qty,
-        path: [],
-        elapsed: 0,
-        back: 0,
-        hold: false
-      });
-      const alt = offers[1];
-      o.decisions.unshift({at:s.time, policy:s.policy, vehicle:v.id, depot:p, qty, minutes,
-        pickup:offers[0].pickupMinutes, delivery:offers[0].deliveryMinutes,
-        rejected:o.exclusions, alternatives:offers.slice(1,4).map(b => ({
-          vehicle:b.v.id, depot:b.p, qty:b.qty, minutes:b.minutes
-        }))});
-      o.decisions.length = Math.min(o.decisions.length, 12);
-      log(s, 'Supply', qty + ' ' + units[o.item] + ' reserved', name(p) + ' allocated stock to ' + o.id + '. ' + s.stock[p][goods.indexOf(o.item)] + ' remain here.');
-      plan(s, v, true);
-      log(s, 'Dispatch', v.id + ' assigned to ' + name(o.site), o.id + ' · ' + qty + ' ' + units[o.item] + ' via ' + name(p) + '. ' + s.policy + ' policy across ' + offers.length + ' feasible options. ETA ' + minutes + ' min.' + (alt ? ' Next option ' + alt.v.id + ' via ' + name(alt.p) + ' carries ' + alt.qty + ' in ' + alt.minutes + ' min.' : ''));
+      reserve(s, request, offers);
     }
   }
 }
