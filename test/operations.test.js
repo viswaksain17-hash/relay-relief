@@ -73,3 +73,23 @@ test('Hindi intake, named keyboard markers and two distinct route styles',()=>{
   assert.match(map(initial()),/tabindex="0" role="button" aria-label=/);
   assert.match(overlay([9],[8]),/stroke-dasharray="11 7"/);
 });
+
+test('refrigerated requests identify distinct stock, fleet and routing blockers', () => {
+  const request = {type:'request',site:'clinic',item:'Medical',qty:120,priority:'Critical',cold:true};
+
+  const shortage = initial();
+  apply(shortage, request);
+  assert.match(shortage.orders.at(-1).reason, /No refrigerated stock.*Secunderabad/);
+  apply(shortage, {type:'restock',site:'north',item:'Medical',qty:40});
+  assert.match(shortage.orders.at(-1).reason, /Waiting for an available refrigerated vehicle/);
+  apply(shortage, {type:'tick',n:120});
+  assert.equal(shortage.orders.at(-1).done, 120);
+
+  const isolated = initial();
+  for (const id of [9, 11, 13]) apply(isolated, {type:'road',id});
+  apply(isolated, {...request,qty:40});
+  assert.match(isolated.orders.at(-1).reason, /No compatible pickup and delivery path/);
+  apply(isolated, {type:'road',id:11});
+  assert.equal(isolated.orders.at(-1).sent, 40);
+  assert.equal(isolated.orders.at(-1).reason, '');
+});
